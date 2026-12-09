@@ -51,9 +51,29 @@ find_package(Sofa.Simulation.Core REQUIRED)
 
 sofa_find_package(SofaPython3 QUIET)
 
+# CUDA support for SofaViscoElastic
+find_package(CUDAToolkit QUIET)
+find_package(SofaCUDA QUIET)
+
+if(SofaCUDA_FOUND AND CUDAToolkit_FOUND)
+    enable_language(CUDA)
+    message(STATUS "[SofaViscoElastic] Found SofaCUDA and CUDAToolkit - Enabling CUDA Viscoelastic Force Field")
+    list(APPEND HEADER_FILES
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaTetrahedronViscoelasticityFEMForceField.h
+    )
+    list(APPEND SOURCE_FILES
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaTetrahedronViscoelasticityFEMForceField.cpp
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaTetrahedronViscoelasticityFEMForceField.cu
+    )
+endif()
 
 add_library(${PROJECT_NAME} SHARED ${HEADER_FILES} ${SOURCE_FILES})
-target_link_libraries(${PROJECT_NAME} PUBLIC Sofa.Simulation.Core )
+target_link_libraries(${PROJECT_NAME} PUBLIC Sofa.Simulation.Core)
+
+if(SofaCUDA_FOUND AND CUDAToolkit_FOUND)
+    target_link_libraries(${PROJECT_NAME} PUBLIC SofaCUDA CUDA::cudart)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SofaViscoElastic/cuda)
+endif()
 
 
 sofa_create_package_with_targets(
