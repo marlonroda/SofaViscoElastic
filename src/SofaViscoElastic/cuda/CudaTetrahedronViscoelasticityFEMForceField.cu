@@ -33,6 +33,7 @@ __global__ void visco_addForce_kernel(
     float3* __restrict__ f,
     const int4* __restrict__ elems,
     const float* __restrict__ shapeInfo,
+    const float* __restrict__ viscoPrev,
     float* __restrict__ viscoHistory,
     float* __restrict__ currentF,
     float* __restrict__ currentS,
@@ -102,17 +103,20 @@ __global__ void visco_addForce_kernel(
 
     // SLS Maxwell First Order relaxation history update:
     // Evisc = (1 / (1 + tau/dt)) * ( (tau/dt) * Evisc_prev + E )
+    // Evisc_prev is the value committed at the end of the previous time step (viscoPrev);
+    // the trial value is written to viscoHistory and committed by the host on AnimateEndEvent,
+    // so several addForce calls within one step do not advance the history several times.
     int h_off = idx * 6;
     float ratio = (dt > 1e-8f) ? (tau / dt) : 100.0f;
     float beta  = 1.0f / (1.0f + ratio);
     float alpha = ratio * beta;
 
-    float Evisc00 = alpha * viscoHistory[h_off + 0] + beta * E00;
-    float Evisc11 = alpha * viscoHistory[h_off + 1] + beta * E11;
-    float Evisc22 = alpha * viscoHistory[h_off + 2] + beta * E22;
-    float Evisc01 = alpha * viscoHistory[h_off + 3] + beta * E01;
-    float Evisc02 = alpha * viscoHistory[h_off + 4] + beta * E02;
-    float Evisc12 = alpha * viscoHistory[h_off + 5] + beta * E12;
+    float Evisc00 = alpha * viscoPrev[h_off + 0] + beta * E00;
+    float Evisc11 = alpha * viscoPrev[h_off + 1] + beta * E11;
+    float Evisc22 = alpha * viscoPrev[h_off + 2] + beta * E22;
+    float Evisc01 = alpha * viscoPrev[h_off + 3] + beta * E01;
+    float Evisc02 = alpha * viscoPrev[h_off + 4] + beta * E02;
+    float Evisc12 = alpha * viscoPrev[h_off + 5] + beta * E12;
 
     viscoHistory[h_off + 0] = Evisc00;
     viscoHistory[h_off + 1] = Evisc11;
@@ -333,6 +337,7 @@ void ViscoelasticFEMForceFieldCuda3f_addForce(
     void* f,
     const void* elems,
     const void* shapeInfo,
+    const void* viscoPrev,
     void* viscoHistory,
     void* currentF,
     void* currentS,
@@ -353,6 +358,7 @@ void ViscoelasticFEMForceFieldCuda3f_addForce(
         (float3*)f,
         (const int4*)elems,
         (const float*)shapeInfo,
+        (const float*)viscoPrev,
         (float*)viscoHistory,
         (float*)currentF,
         (float*)currentS,

@@ -49,6 +49,7 @@ public:
     void addKToMatrix(sofa::linearalgebra::BaseMatrix* mat, SReal k, unsigned int& offset) override;
     void buildStiffnessMatrix(core::behavior::StiffnessMatrix* matrix) override;
     void buildDampingMatrix(core::behavior::DampingMatrix*) override {}
+    void handleEvent(core::objectmodel::Event* event) override;
 
     SReal getPotentialEnergy(const core::MechanicalParams*, const DataVecCoord&) const override { return 0.0; }
 
@@ -68,12 +69,13 @@ private:
 
     CudaVector<GPUTetra> m_elems;     // Connectivity (nbTets)
     CudaVector<float> m_shapeInfo;    // (nbTets * 10): b1(3), b2(3), b3(3), V0(1)
-    CudaVector<float> m_viscoHistory; // (nbTets * 6): Evisc00, Evisc11, Evisc22, Evisc01, Evisc02, Evisc12
+    CudaVector<float> m_viscoPrev;    // (nbTets * 6): Evisc committed at the end of the previous step
+    CudaVector<float> m_viscoHistory; // (nbTets * 6): trial Evisc00, Evisc11, Evisc22, Evisc01, Evisc02, Evisc12
+    bool m_trialValid = false;        // an addForce ran since the last commit
     CudaVector<float> m_currentF;     // (nbTets * 9)
     CudaVector<float> m_currentS;     // (nbTets * 6)
 
-    // Precomputed elemental stiffness blocks for addKToMatrix (16 3x3 blocks per tet)
-    type::vector<type::Mat<3, 3, float>> m_elemStiffness;
+    float effectiveShearModulus() const;
 
     void parseParameters();
     void computeShapeVectorsAndStiffness();

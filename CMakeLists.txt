@@ -56,14 +56,29 @@ find_package(CUDAToolkit QUIET)
 find_package(SofaCUDA QUIET)
 
 if(SofaCUDA_FOUND AND CUDAToolkit_FOUND)
+    # same default as SofaCUDA.Core; must be set before the CUDA language is enabled
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+            set(CMAKE_CUDA_ARCHITECTURES native)
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES 75)
+        endif()
+    endif()
     enable_language(CUDA)
-    message(STATUS "[SofaViscoElastic] Found SofaCUDA and CUDAToolkit - Enabling CUDA Viscoelastic Force Field")
+    message(STATUS "[SofaViscoElastic] Found SofaCUDA and CUDAToolkit - Enabling CUDA Viscoelastic Force Fields")
     list(APPEND HEADER_FILES
         ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaTetrahedronViscoelasticityFEMForceField.h
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaViscoelasticityElementStiffness.h
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/ZenerMath.h
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/ZenerKernelBody.h
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/ZenerTetrahedronFEMForceField.h
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/ZenerTetrahedronFEMForceField.inl
     )
     list(APPEND SOURCE_FILES
         ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaTetrahedronViscoelasticityFEMForceField.cpp
         ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/CudaTetrahedronViscoelasticityFEMForceField.cu
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/ZenerTetrahedronFEMForceField.cpp
+        ${SOFAVISCOELASTIC_SOURCE_DIR}/cuda/ZenerTetrahedronFEMForceField.cu
     )
 endif()
 
@@ -72,6 +87,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC Sofa.Simulation.Core)
 
 if(SofaCUDA_FOUND AND CUDAToolkit_FOUND)
     target_link_libraries(${PROJECT_NAME} PUBLIC SofaCUDA CUDA::cudart)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE SOFAVISCOELASTIC_HAVE_CUDA)
     target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SofaViscoElastic/cuda)
 endif()
 

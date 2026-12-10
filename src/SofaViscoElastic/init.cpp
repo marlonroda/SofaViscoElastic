@@ -40,12 +40,28 @@ using sofa::helper::system::PluginManager;
 
 namespace sofa::SofaViscoElastic
 {
-    
+
+#ifdef SOFAVISCOELASTIC_HAVE_CUDA
+extern void registerCudaTetrahedronViscoelasticityFEMForceField(sofa::core::ObjectFactory* factory);
+extern void registerZenerTetrahedronFEMForceField(sofa::core::ObjectFactory* factory);
+#endif
+
 extern "C" {
     SOFAVISCOELASTIC_API void initExternalModule();
     SOFAVISCOELASTIC_API const char* getModuleName();
     SOFAVISCOELASTIC_API const char* getModuleVersion();
     SOFAVISCOELASTIC_API const char* getModuleComponentList();
+    SOFAVISCOELASTIC_API void registerObjects(sofa::core::ObjectFactory* factory);
+}
+
+// Explicit registration. The CPU components still use the implicit RegisterObject,
+// which is deprecated since v24.12 and should move here before v26.12.
+void registerObjects([[maybe_unused]] sofa::core::ObjectFactory* factory)
+{
+#ifdef SOFAVISCOELASTIC_HAVE_CUDA
+    registerCudaTetrahedronViscoelasticityFEMForceField(factory);
+    registerZenerTetrahedronFEMForceField(factory);
+#endif
 }
 
 void initExternalModule()

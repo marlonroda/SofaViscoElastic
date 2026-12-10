@@ -2,6 +2,8 @@
 *  THE SOFA VISCOELASTIC PLUGIN - CUDA CLASS IMPLEMENTATION                   *
 ******************************************************************************/
 #include "CudaTetrahedronViscoelasticityFEMForceField.h"
+#include "CudaViscoelasticityElementStiffness.h"
+#include <sofa/simulation/AnimateEndEvent.h>
 
 #include <sofa/core/ObjectFactory.h>
 #include <sofa/core/MechanicalParams.h>
@@ -22,6 +24,7 @@ void ViscoelasticFEMForceFieldCuda3f_addForce(
     void* f,
     const void* elems,
     const void* shapeInfo,
+    const void* viscoPrev,
     void* viscoHistory,
     void* currentF,
     void* currentS,
@@ -55,6 +58,7 @@ CudaTetrahedronViscoelasticityFEMForceField::CudaTetrahedronViscoelasticityFEMFo
     , d_materialName(initData(&d_materialName, std::string("SLSMaxwellFirstOrder"), "materialName", "Name of the viscoelastic material model"))
     , l_topology(initLink("topology", "Link to the mesh topology container"))
 {
+    this->f_listening.setValue(true); // AnimateEndEvent commits the viscous history
 }
 
 CudaTetrahedronViscoelasticityFEMForceField::~CudaTetrahedronViscoelasticityFEMForceField() = default;
@@ -105,23 +109,28 @@ void CudaTetrahedronViscoelasticityFEMForceField::computeShapeVectorsAndStiffnes
         return;
     }
 
-    const auto& posRead = pState->read(core::vec_id::read_access::position)->getValue();
+    // reference configuration = rest positions (as in the CPU TetrahedronViscoelasticityFEMForceField),
+    // so that reinit() during a simulation does not redefine the rest shape
+    const auto& posRead = pState->read(core::vec_id::read_access::restPosition)->getValue();
     const auto* hostPos = posRead.hostRead();
 
     m_elems.resize(m_nbTets);
     m_shapeInfo.resize(m_nbTets * 10);
+    m_viscoPrev.resize(m_nbTets * 6);
     m_viscoHistory.resize(m_nbTets * 6);
     m_currentF.resize(m_nbTets * 9);
     m_currentS.resize(m_nbTets * 6);
-    m_elemStiffness.resize(m_nbTets * 16);
+    m_trialValid = false;
 
     // Initialize history, currentF (identity), and currentS (zero)
     float* hVisco = m_viscoHistory.hostWrite();
+    float* hPrev = m_viscoPrev.hostWrite();
     float* hF = m_currentF.hostWrite();
     float* hS = m_currentS.hostWrite();
     for (unsigned int i = 0; i < m_nbTets * 6; ++i)
     {
         hVisco[i] = 0.0f;
+        hPrev[i] = 0.0f;
         hS[i] = 0.0f;
     }
     for (unsigned int i = 0; i < m_nbTets; ++i)
@@ -179,14 +188,6 @@ void CudaTetrahedronViscoelasticityFEMForceField::computeShapeVectorsAndStiffnes
             (d10[0]*d20[1] - d10[1]*d20[0]) * invVol6
         };
 
-        float b0[3] = {
-            -(b1[0] + b2[0] + b3[0]),
-            -(b1[1] + b2[1] + b3[1]),
-            -(b1[2] + b2[2] + b3[2])
-        };
-
-        const float* all_b[4] = { b0, b1, b2, b3 };
-
         int s_off = i * 10;
         m_shapeInfo.hostWrite()[s_off + 0] = b1[0];
         m_shapeInfo.hostWrite()[s_off + 1] = b1[1];
@@ -199,33 +200,12 @@ void CudaTetrahedronViscoelasticityFEMForceField::computeShapeVectorsAndStiffnes
         m_shapeInfo.hostWrite()[s_off + 8] = b3[2];
         m_shapeInfo.hostWrite()[s_off + 9] = V0;
 
-        // Precompute 16 elemental stiffness blocks K_ab (3x3 each) for long-term elasticity
-        // K_ab = V0 * [ lambda * (b_a (x) b_b) + G0 * ( (b_b (x) b_a) + (b_a . b_b) * I ) ]
-        for (int a = 0; a < 4; ++a)
-        {
-            for (int b = 0; b < 4; ++b)
-            {
-                type::Mat<3, 3, float> Kab;
-                float dot_ab = all_b[a][0]*all_b[b][0] + all_b[a][1]*all_b[b][1] + all_b[a][2]*all_b[b][2];
-
-                for (int r = 0; r < 3; ++r)
-                {
-                    for (int c = 0; c < 3; ++c)
-                    {
-                        float term1 = m_lambda * all_b[a][r] * all_b[b][c];
-                        float term2 = m_G0 * all_b[b][r] * all_b[a][c];
-                        float term3 = (r == c) ? (m_G0 * dot_ab) : 0.0f;
-                        Kab[r][c] = V0 * (term1 + term2 + term3);
-                    }
-                }
-                m_elemStiffness[i * 16 + a * 4 + b] = Kab;
-            }
-        }
     }
 
     // Trigger device memory sync
     m_elems.deviceWrite();
     m_shapeInfo.deviceWrite();
+    m_viscoPrev.deviceWrite();
     m_viscoHistory.deviceWrite();
     m_currentF.deviceWrite();
     m_currentS.deviceWrite();
@@ -265,6 +245,7 @@ void CudaTetrahedronViscoelasticityFEMForceField::addForce(
         dev_f,
         m_elems.deviceRead(),
         m_shapeInfo.deviceRead(),
+        m_viscoPrev.deviceRead(),
         m_viscoHistory.deviceWrite(),
         m_currentF.deviceWrite(),
         m_currentS.deviceWrite(),
@@ -276,6 +257,25 @@ void CudaTetrahedronViscoelasticityFEMForceField::addForce(
     );
 
     d_f.endEdit();
+    m_trialValid = true;
+}
+
+void CudaTetrahedronViscoelasticityFEMForceField::handleEvent(core::objectmodel::Event* event)
+{
+    Inherited::handleEvent(event);
+    if (sofa::simulation::AnimateEndEvent::checkEventType(event) && m_trialValid)
+    {
+        // the trial history of the last addForce of the step becomes the committed one
+        m_viscoPrev.swap(m_viscoHistory);
+        m_trialValid = false;
+    }
+}
+
+float CudaTetrahedronViscoelasticityFEMForceField::effectiveShearModulus() const
+{
+    const float dt = (float)this->getContext()->getDt();
+    const float ratio = (dt > 1e-8f) ? (m_tau / dt) : 100.0f;
+    return m_G0 + ratio / (1.0f + ratio) * m_G1;
 }
 
 void CudaTetrahedronViscoelasticityFEMForceField::addDForce(
@@ -290,10 +290,7 @@ void CudaTetrahedronViscoelasticityFEMForceField::addDForce(
     const float* dev_dx = (const float*)d_dx.getValue().deviceRead();
     float* dev_df = (float*)d_df.beginEdit()->deviceWrite();
 
-    float dt = (float)this->getContext()->getDt();
-    float ratio = (dt > 1e-8f) ? (m_tau / dt) : 100.0f;
-    float alpha = ratio / (1.0f + ratio);
-    float Geff = m_G0 + alpha * m_G1;
+    const float Geff = effectiveShearModulus();
 
     ViscoelasticFEMForceFieldCuda3f_addDForce(
         m_nbTets,
@@ -319,80 +316,45 @@ void CudaTetrahedronViscoelasticityFEMForceField::addKToMatrix(
 {
     if (m_nbTets == 0) return;
 
-    // Direct block write for CompressedRowSparseMatrix<Mat3x3f>
-    if (auto* crsmat_f = dynamic_cast<sofa::linearalgebra::CompressedRowSparseMatrix<type::Mat<3,3,float>>*>(mat))
-    {
-        int offd3 = offset / 3;
-        const auto* hostElems = m_elems.hostRead();
-
-        for (unsigned int e = 0; e < m_nbTets; ++e)
-        {
-            const auto& tet = hostElems[e];
-            int nodes[4] = { tet.x, tet.y, tet.z, tet.w };
-
-            for (int a = 0; a < 4; ++a)
-            {
-                int na = offd3 + nodes[a];
-                for (int b = 0; b < 4; ++b)
-                {
-                    int nb = offd3 + nodes[b];
-                    const auto& Kab = m_elemStiffness[e * 16 + a * 4 + b];
-                    *crsmat_f->wblock(na, nb, true) += Kab * (float)(-k);
-                }
-            }
-        }
-        return;
-    }
-
-    // Direct block write for CompressedRowSparseMatrix<Mat3x3d>
-    if (auto* crsmat_d = dynamic_cast<sofa::linearalgebra::CompressedRowSparseMatrix<type::Mat<3,3,double>>*>(mat))
-    {
-        int offd3 = offset / 3;
-        const auto* hostElems = m_elems.hostRead();
-
-        for (unsigned int e = 0; e < m_nbTets; ++e)
-        {
-            const auto& tet = hostElems[e];
-            int nodes[4] = { tet.x, tet.y, tet.z, tet.w };
-
-            for (int a = 0; a < 4; ++a)
-            {
-                int na = offd3 + nodes[a];
-                for (int b = 0; b < 4; ++b)
-                {
-                    int nb = offd3 + nodes[b];
-                    const auto& Kab = m_elemStiffness[e * 16 + a * 4 + b];
-                    type::Mat<3, 3, double> Kab_d;
-                    for (int r = 0; r < 3; ++r)
-                        for (int c = 0; c < 3; ++c)
-                            Kab_d[r][c] = (double)Kab[r][c] * (-k);
-                    *crsmat_d->wblock(na, nb, true) += Kab_d;
-                }
-            }
-        }
-        return;
-    }
-
-    // Generic fallback: mat->add
+    // Same tangent as addDForce: current F and S, Geff, plus the geometric term
     const auto* hostElems = m_elems.hostRead();
+    const float* hostF = m_currentF.hostRead();
+    const float* hostS = m_currentS.hostRead();
+    const float* hostShape = m_shapeInfo.hostRead();
+    const float Geff = effectiveShearModulus();
+
+    auto* crsmat_f = dynamic_cast<sofa::linearalgebra::CompressedRowSparseMatrix<type::Mat<3,3,float>>*>(mat);
+    auto* crsmat_d = dynamic_cast<sofa::linearalgebra::CompressedRowSparseMatrix<type::Mat<3,3,double>>*>(mat);
+    const int offd3 = offset / 3;
+
     for (unsigned int e = 0; e < m_nbTets; ++e)
     {
         const auto& tet = hostElems[e];
-        int nodes[4] = { tet.x, tet.y, tet.z, tet.w };
-
+        const int nodes[4] = { tet.x, tet.y, tet.z, tet.w };
         for (int a = 0; a < 4; ++a)
         {
-            int na = offset + 3 * nodes[a];
             for (int b = 0; b < 4; ++b)
             {
-                int nb = offset + 3 * nodes[b];
-                const auto& Kab = m_elemStiffness[e * 16 + a * 4 + b];
-                for (int r = 0; r < 3; ++r)
+                double K[3][3];
+                cudavisco::slsElementStiffnessBlock(hostShape + e * 10, hostF + e * 9, hostS + e * 6,
+                                                    Geff, m_lambda, a, b, K);
+                if (crsmat_f)
                 {
-                    for (int c = 0; c < 3; ++c)
-                    {
-                        mat->add(na + r, nb + c, (SReal)(-Kab[r][c] * k));
-                    }
+                    type::Mat<3, 3, float> B;
+                    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) B[r][c] = (float)(-K[r][c] * k);
+                    *crsmat_f->wblock(offd3 + nodes[a], offd3 + nodes[b], true) += B;
+                }
+                else if (crsmat_d)
+                {
+                    type::Mat<3, 3, double> B;
+                    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) B[r][c] = -K[r][c] * k;
+                    *crsmat_d->wblock(offd3 + nodes[a], offd3 + nodes[b], true) += B;
+                }
+                else
+                {
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            mat->add(offset + 3 * nodes[a] + r, offset + 3 * nodes[b] + c, (SReal)(-K[r][c] * k));
                 }
             }
         }
@@ -414,72 +376,36 @@ void CudaTetrahedronViscoelasticityFEMForceField::buildStiffnessMatrix(
     auto dfdx = matrix->getForceDerivativeIn(pState).withRespectToPositionsIn(pState);
     const auto* hostElems = m_elems.hostRead();
     const float* hostF = m_currentF.hostRead();
+    const float* hostS = m_currentS.hostRead();
     const float* hostShape = m_shapeInfo.hostRead();
-
-    float dt = (float)this->getContext()->getDt();
-    float ratio = (dt > 1e-8f) ? (m_tau / dt) : 100.0f;
-    float alpha = ratio / (1.0f + ratio);
-    float Geff = m_G0 + alpha * m_G1;
+    const float Geff = effectiveShearModulus();
 
     for (unsigned int e = 0; e < m_nbTets; ++e)
     {
         const auto& tet = hostElems[e];
-        int nodes[4] = { tet.x, tet.y, tet.z, tet.w };
-
-        const float* s = hostShape + e * 10;
-        const float b1[3] = { s[0], s[1], s[2] };
-        const float b2[3] = { s[3], s[4], s[5] };
-        const float b3[3] = { s[6], s[7], s[8] };
-        const float b0[3] = { -(b1[0]+b2[0]+b3[0]), -(b1[1]+b2[1]+b3[1]), -(b1[2]+b2[2]+b3[2]) };
-        const float V0 = s[9];
-        const float* all_b[4] = { b0, b1, b2, b3 };
-
-        const float* F = hostF + e * 9;
-        // btilde_a = F * b_a
-        float bt[4][3];
+        const int nodes[4] = { tet.x, tet.y, tet.z, tet.w };
         for (int a = 0; a < 4; ++a)
         {
-            bt[a][0] = F[0]*all_b[a][0] + F[1]*all_b[a][1] + F[2]*all_b[a][2];
-            bt[a][1] = F[3]*all_b[a][0] + F[4]*all_b[a][1] + F[5]*all_b[a][2];
-            bt[a][2] = F[6]*all_b[a][0] + F[7]*all_b[a][1] + F[8]*all_b[a][2];
-        }
-
-        // FFt = F * F^T
-        float FFt[3][3];
-        for (int r = 0; r < 3; ++r)
-        {
-            for (int c = 0; c < 3; ++c)
-            {
-                FFt[r][c] = F[r*3+0]*F[c*3+0] + F[r*3+1]*F[c*3+1] + F[r*3+2]*F[c*3+2];
-            }
-        }
-
-        for (int a = 0; a < 4; ++a)
-        {
-            int na = 3 * nodes[a];
             for (int b = 0; b < 4; ++b)
             {
-                int nb = 3 * nodes[b];
-                float dot_ab = all_b[a][0]*all_b[b][0] + all_b[a][1]*all_b[b][1] + all_b[a][2]*all_b[b][2];
+                double K[3][3];
+                cudavisco::slsElementStiffnessBlock(hostShape + e * 10, hostF + e * 9, hostS + e * 6,
+                                                    Geff, m_lambda, a, b, K);
                 for (int r = 0; r < 3; ++r)
-                {
                     for (int c = 0; c < 3; ++c)
-                    {
-                        float k_rc = V0 * (
-                            m_lambda * bt[a][r] * bt[b][c] +
-                            Geff * (bt[b][r] * bt[a][c] + dot_ab * FFt[r][c])
-                        );
-                        dfdx(na + r, nb + c) += (SReal)(-k_rc);
-                    }
-                }
+                        dfdx(3 * nodes[a] + r, 3 * nodes[b] + c) += (SReal)(-K[r][c]);
             }
         }
     }
 }
 
 // ----------------------------------------------------------------------------
-// SOFA FACTORY REGISTRATION
-static int CudaTetrahedronViscoelasticityFEMForceFieldClass = core::RegisterObject("CUDA Viscoelastic tetrahedral FEM forcefield")
-    .add< CudaTetrahedronViscoelasticityFEMForceField >();
+// SOFA FACTORY REGISTRATION (explicit, called from registerObjects in init.cpp;
+// the implicit RegisterObject is deprecated and goes away after v26.12)
+void registerCudaTetrahedronViscoelasticityFEMForceField(sofa::core::ObjectFactory* factory)
+{
+    factory->registerObjects(core::ObjectRegistrationData("CUDA Viscoelastic tetrahedral FEM forcefield")
+        .add< CudaTetrahedronViscoelasticityFEMForceField >());
+}
 
 } // namespace sofa::SofaViscoElastic

@@ -131,3 +131,19 @@ Visco-Hyperelastixcity will be added with Hysteresis modeling/parametrization. S
  The plugin was developed in collaboration between the Brubotics lab of the VUB (Vrije Universiteit Brussel) University and the DEFROST team of the INRIA Institute in Lille. 
  The authors of this plugin are looking for future collaborations for further developments.
  For other info please contact: pasquale.ferrentino@vub.be.
+
+## CUDA force fields (requires SofaCUDA, SOFA v26.06)
+
+Built automatically when SofaCUDA and the CUDA toolkit are found. Both use `template="CudaVec3f"`.
+
+**`ZenerTetrahedronFEMForceField`**: drop in replacement of `TetrahedronFEMForceField template="CudaVec3f"` (corotational, `method="large"`). It runs SofaCUDA's elastic kernel unchanged, then adds a modified Zener law on the deviatoric strain: spring `youngModulus` in parallel with a Maxwell arm (`youngModulusMaxwell`, `tauMaxwell`), in series with a flow dashpot (`tauFlow` = eta_f / mu_inf, 0 = no flow). Each value can be given per tetrahedron. The volumetric part stays elastic. History is stored in the corotated frame and advanced once per time step (backward Euler, algorithmic tangent). With `youngModulusMaxwell="0" tauFlow="0"` it gives the same result as the original component. Example: `examples/cuda/ZenerCreepBlock.scn`.
+
+**`CudaTetrahedronViscoelasticityFEMForceField`**: GPU port of the CPU `SLSMaxwellFirstOrder` model (Green strain, `ParameterSet="G0 G1 tau lambda"`, one material per component). Note that the St Venant Kirchhoff elastic part loses stiffness beyond about 42 % compression.
+
+Tests without SOFA nor GPU, running the kernel code on the CPU (`tests/cuda`):
+
+```bash
+cd tests/cuda
+g++ -O2 -std=c++17 -I../../src zener_reference.cpp -o zener_reference && ./zener_reference
+python3 extract_sls_kernels.py && g++ -O2 -std=c++17 -I../../src sls_kernels_check.cpp -o sls_kernels_check && ./sls_kernels_check
+```
